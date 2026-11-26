@@ -1,0 +1,8 @@
+{
+  "name": "EletroTudo Entregas",
+  "description": "Sistema de gestão e acompanhamento de entregas em tempo real para vendedores, entregadores e administradores da EletroTudo Materiais Elétricos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
