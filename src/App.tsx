@@ -21,6 +21,19 @@ import type {
   StoreState,
   UserRole,
 } from './types.ts';
+import {
+  clearApiSessionToken,
+  clearPresence,
+  createDeliveryRequest,
+  createStaffSession,
+  deleteStaffUserRequest,
+  fetchStoreState,
+  markNotificationsReadRequest,
+  saveStaffUserRequest,
+  subscribeToStoreEvents,
+  toggleStaffUserActiveRequest,
+  updateDeliveryRequest,
+} from './services/api.ts';
 import { ROLE_META } from './utils/formatters.ts';
 import { AdminReportsView } from './components/AdminReportsView.tsx';
 import { BrandLogo, DeliveryLockup } from './components/BrandLogo.tsx';
@@ -49,6 +62,10 @@ function getOrCreateTabSessionId(): string {
 export default function App() {
   const [tabSessionId] = useState<string>(() => getOrCreateTabSessionId());
   const [store, setStore] = useState<StoreState | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [selectingUser, setSelectingUser] = useState(false);
+
   const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
     try {
       return sessionStorage.getItem('eletrotudo_user_id');
@@ -75,63 +92,82 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/state')
-      .then((res) => res.json())
-      .then((data: StoreState) => {
-        if (active) setStore(data);
-      })
-      .catch(() => {
-        // SSE will sync when available
-      });
+    let events: EventSource | null = null;
 
-    const params = new URLSearchParams({ sessionId: tabSessionId });
-    if (currentUserId) params.set('userId', currentUserId);
-
-    const events = new EventSource(`/api/events?${params.toString()}`);
-    events.addEventListener('state_update', (evt) => {
+    (async () => {
       try {
-        const parsed = JSON.parse((evt as MessageEvent).data) as {
-          type: string;
-          state: StoreState;
-        };
-        if (active && parsed.state) {
-          setStore(parsed.state);
+        setLoadError(null);
+        const initial = await fetchStoreState();
+        if (active) setStore(initial);
+
+        if (currentUserId) {
+          try {
+            const session = await createStaffSession(currentUserId, tabSessionId);
+            if (active && session.state) {
+              setStore(session.state);
+            }
+          } catch {
+            clearApiSessionToken();
+            if (active) {
+              setCurrentUserId(null);
+              try {
+                sessionStorage.removeItem('eletrotudo_user_id');
+              } catch {
+                // ignore
+              }
+            }
+          }
         }
-      } catch {
-        // ignore parse errors
+
+        events = subscribeToStoreEvents(tabSessionId, currentUserId, (nextState) => {
+          if (active) {
+            setStore(nextState);
+          }
+        });
+      } catch (err) {
+        if (active) {
+          setLoadError(
+            err instanceof Error ? err.message : 'Não foi possível carregar os dados.'
+          );
+        }
       }
-    });
+    })();
 
     return () => {
       active = false;
-      events.close();
+      events?.close();
     };
   }, [tabSessionId]);
-
-  useEffect(() => {
-    fetch('/api/presence', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId: tabSessionId, userId: currentUserId }),
-    }).catch(() => {});
-  }, [tabSessionId, currentUserId]);
 
   const currentUser = useMemo(() => {
     if (!store || !currentUserId) return null;
     return store.users.find((u) => u.id === currentUserId && u.active) || null;
   }, [store, currentUserId]);
 
-  const handleSelectUser = (user: AppUser) => {
-    setCurrentUserId(user.id);
+  const handleSelectUser = async (user: AppUser) => {
+    setSelectingUser(true);
+    setSessionError(null);
     try {
-      sessionStorage.setItem('eletrotudo_user_id', user.id);
-    } catch {
-      // ignore storage issues
+      const session = await createStaffSession(user.id, tabSessionId);
+      setStore(session.state);
+      setCurrentUserId(user.id);
+      try {
+        sessionStorage.setItem('eletrotudo_user_id', user.id);
+      } catch {
+        // ignore storage issues
+      }
+      setActiveTab('inicio');
+    } catch (err) {
+      setSessionError(
+        err instanceof Error ? err.message : 'Não foi possível entrar neste perfil.'
+      );
+    } finally {
+      setSelectingUser(false);
     }
-    setActiveTab('inicio');
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await clearPresence(tabSessionId, currentUserId);
     setCurrentUserId(null);
     try {
       sessionStorage.removeItem('eletrotudo_user_id');
@@ -193,20 +229,7 @@ export default function App() {
     deliveryType: DeliveryType;
   }) => {
     if (!currentUser) return;
-    const res = await fetch('/api/deliveries', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        sellerId: currentUser.id,
-        sellerName: currentUser.name,
-        branch: currentUser.branch,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Erro ao cadastrar entrega.');
-    }
+    const data = await createDeliveryRequest(payload, tabSessionId, currentUser.id);
     if (data.state) setStore(data.state);
     setActiveTab('inicio');
     showToast(`Entrega #${payload.orderNumber} enviada para a rota!`);
@@ -225,23 +248,19 @@ export default function App() {
     }
   ) => {
     if (!currentUser) return;
-    const res = await fetch(`/api/deliveries/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...patch,
-        actorId: currentUser.id,
-        actorName: currentUser.name,
-        actorRole: currentUser.role,
-      }),
-    });
-    const data = await res.json();
-    if (data.state) setStore(data.state);
-    if (!res.ok) {
-      showToast(data.error || 'Pedido atualizado por outro operador.');
-      throw new Error(data.error || 'Erro ao atualizar entrega.');
+    const result = await updateDeliveryRequest(
+      id,
+      patch,
+      tabSessionId,
+      currentUser.id
+    );
+    if (result.state) setStore(result.state);
+    if (!result.ok || !result.delivery) {
+      const msg = result.error || 'Pedido atualizado por outro operador.';
+      showToast(msg);
+      throw new Error(msg);
     }
-    showToast(`Pedido #${data.delivery.orderNumber} atualizado.`);
+    showToast(`Pedido #${result.delivery.orderNumber} atualizado.`);
   };
 
   const handleQuickStartRoute = async (delivery: Delivery) => {
@@ -272,23 +291,13 @@ export default function App() {
 
   const handleMarkAllRead = async () => {
     if (!currentUser) return;
-    const res = await fetch('/api/notifications/read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: currentUser.id }),
-    });
-    const data = await res.json();
+    const data = await markNotificationsReadRequest(tabSessionId, currentUser.id);
     if (data.state) setStore(data.state);
   };
 
   const handleSelectNotification = async (notif: AppNotification) => {
     if (!currentUser) return;
-    fetch('/api/notifications/read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: currentUser.id, notificationId: notif.id }),
-    })
-      .then((r) => r.json())
+    markNotificationsReadRequest(tabSessionId, currentUser.id, notif.id)
       .then((d) => {
         if (d.state) setStore(d.state);
       })
@@ -309,59 +318,75 @@ export default function App() {
     vehicle?: string;
     station?: string;
   }) => {
+    if (!currentUser) return;
+    const data = await saveStaffUserRequest(payload, tabSessionId, currentUser.id);
+    if (data.state) setStore(data.state);
     if (payload.id) {
-      const res = await fetch(`/api/users/${payload.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao atualizar colaborador.');
-      if (data.state) setStore(data.state);
       showToast(`Colaborador ${payload.name} atualizado.`);
     } else {
-      const res = await fetch('/api/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao cadastrar colaborador.');
-      if (data.state) setStore(data.state);
       showToast(`${ROLE_META[payload.role].label} ${payload.name} cadastrado com sucesso.`);
     }
   };
 
   const handleToggleUserActive = async (userId: string) => {
-    const res = await fetch(`/api/users/${userId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    const data = await res.json();
+    if (!currentUser) return;
+    const data = await toggleStaffUserActiveRequest(
+      userId,
+      tabSessionId,
+      currentUser.id
+    );
     if (data.state) setStore(data.state);
   };
 
   const handleDeleteUser = async (userId: string) => {
-    const res = await fetch(`/api/users/${userId}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (data.state) setStore(data.state);
+    if (!currentUser) return;
+    const result = await deleteStaffUserRequest(
+      userId,
+      tabSessionId,
+      currentUser.id
+    );
+    if (!result.ok) {
+      showToast(result.error || 'Não foi possível remover colaborador.');
+      return;
+    }
+    if (result.state) setStore(result.state);
     showToast('Colaborador removido da equipe.');
   };
+
+  if (loadError) {
+    return (
+      <div className="min-h-screen bg-[#061428] flex flex-col items-center justify-center text-white px-6 text-center gap-4">
+        <BrandLogo variant="full" />
+        <p className="text-sm text-red-200 max-w-md">{loadError}</p>
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="px-4 py-2.5 rounded-xl bg-[#0095F6] text-white text-xs font-bold"
+        >
+          Tentar novamente
+        </button>
+      </div>
+    );
+  }
 
   if (!store) {
     return (
       <div className="min-h-screen bg-[#061428] flex flex-col items-center justify-center text-white gap-4">
         <BrandLogo variant="full" />
-        <p className="text-sm text-sky-200">Carregando sistema de entregas...</p>
+        <p className="text-sm text-sky-200">Carregando dados da operação...</p>
       </div>
     );
   }
 
   if (!currentUser) {
-    return <WelcomeScreen users={store.users} onSelectUser={handleSelectUser} />;
+    return (
+      <WelcomeScreen
+        users={store.users}
+        selecting={selectingUser}
+        errorMessage={sessionError}
+        onSelectUser={handleSelectUser}
+      />
+    );
   }
 
   const isAdmin = currentUser.role === 'administrador';
